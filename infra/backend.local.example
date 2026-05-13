@@ -1,0 +1,16 @@
+# Example: Local Backend Configuration (for testing/small teams)
+# Copy this file to backend.tf.dev, backend.tf.stg, backend.tf.prod
+# 
+# WARNING: Local backend stores state on disk and doesn't support state locking.
+# Not recommended for team collaboration or production use.
+
+terraform {
+  backend "local" {
+    path = "terraform-ENVIRONMENT.tfstate"  # e.g., terraform-development.tfstate
+  }
+}
+
+# Alternative: Comment out backend block entirely to use default local backend
+# terraform {
+#   # No backend block = uses local backend in current directory
+# }

@@ -1,0 +1,210 @@
+name: Deploy to Auth0
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to deploy"
+        type: choice
+        required: true
+        options:
+          - development
+          - staging
+          - production
+      auto_approve:
+        description: "Auto-approve Terraform apply"
+        type: boolean
+        required: false
+        default: false
+
+run-name: Deploy to ${{ github.event.inputs.environment }}
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment }}
+    env:
+      TF_VAR_env: ${{ github.event.inputs.environment }}
+    outputs:
+      plan_exitcode: ${{ steps.plan.outputs.exitcode }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.5.0"
+          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+
+      - name: Configure Terraform Backend
+        run: |
+          cd infra
+          # Use environment-specific backend config if it exists
+          if [ -f "backend.tf.${{ github.event.inputs.environment }}" ]; then
+            cp backend.tf.${{ github.event.inputs.environment }} backend.tf
+          fi
+
+      - name: Create tfvars from secrets
+        run: |
+          cd infra/config
+          cat > ${{ github.event.inputs.environment }}.tfvars.secret <<EOF
+          # Auto-generated from GitHub Secrets
+          env = "${{ github.event.inputs.environment }}"
+          
+          tenant = {
+            tenant_id               = "${{ secrets.AUTH0_TENANT_ID }}"
+            tenant_domain           = "${{ secrets.AUTH0_TENANT_DOMAIN }}"
+            custom_domain           = "${{ secrets.AUTH0_CUSTOM_DOMAIN }}"
+            terraform_client_id     = "${{ secrets.AUTH0_TERRAFORM_CLIENT_ID }}"
+            terraform_client_secret = "${{ secrets.AUTH0_TERRAFORM_CLIENT_SECRET }}"
+            tenant_name             = "${{ secrets.AUTH0_TENANT_NAME }}"
+            logo_url                = "${{ secrets.AUTH0_LOGO_URL }}"
+            support_url             = "${{ secrets.AUTH0_SUPPORT_URL }}"
+            enable_mfa              = ${{ secrets.AUTH0_ENABLE_MFA || 'false' }}
+            customdb_idp_url        = "${{ secrets.AUTH0_CUSTOMDB_IDP_URL || '' }}"
+            customdb_idp_client_id  = "${{ secrets.AUTH0_CUSTOMDB_CLIENT_ID || '' }}"
+            customdb_idp_client_secret = "${{ secrets.AUTH0_CUSTOMDB_CLIENT_SECRET || '' }}"
+          }
+          EOF
+
+      - name: Merge configuration files
+        run: |
+          cd infra/config
+          # If environment-specific tfvars exists, merge with secrets
+          if [ -f "${{ github.event.inputs.environment }}.tfvars" ]; then
+            cat ${{ github.event.inputs.environment }}.tfvars >> ${{ github.event.inputs.environment }}.tfvars.secret
+          fi
+
+      - name: Terraform Init
+        run: |
+          cd infra
+          terraform init
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          cd infra
+          terraform plan \
+            -var-file="config/${{ github.event.inputs.environment }}.tfvars.secret" \
+            -out=tfplan \
+            -detailed-exitcode || echo "exitcode=$?" >> $GITHUB_OUTPUT
+
+      - name: Upload Plan
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-plan
+          path: infra/tfplan
+          retention-days: 5
+
+      - name: Comment Plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const output = `#### Terraform Plan 📖
+            Environment: \`${{ github.event.inputs.environment }}\`
+            
+            <details><summary>Show Plan</summary>
+            
+            \`\`\`
+            ${{ steps.plan.outputs.stdout }}
+            \`\`\`
+            
+            </details>
+            
+            *Pusher: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+  terraform-apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+    if: github.event.inputs.auto_approve == 'true' || needs.terraform-plan.outputs.plan_exitcode == '2'
+    environment: ${{ github.event.inputs.environment }}
+    env:
+      TF_VAR_env: ${{ github.event.inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.5.0"
+          cli_config_credentials_token: ${{ secrets.TF_API_TOKEN }}
+
+      - name: Configure Terraform Backend
+        run: |
+          cd infra
+          if [ -f "backend.tf.${{ github.event.inputs.environment }}" ]; then
+            cp backend.tf.${{ github.event.inputs.environment }} backend.tf
+          fi
+
+      - name: Create tfvars from secrets
+        run: |
+          cd infra/config
+          cat > ${{ github.event.inputs.environment }}.tfvars.secret <<EOF
+          env = "${{ github.event.inputs.environment }}"
+          
+          tenant = {
+            tenant_id               = "${{ secrets.AUTH0_TENANT_ID }}"
+            tenant_domain           = "${{ secrets.AUTH0_TENANT_DOMAIN }}"
+            custom_domain           = "${{ secrets.AUTH0_CUSTOM_DOMAIN }}"
+            terraform_client_id     = "${{ secrets.AUTH0_TERRAFORM_CLIENT_ID }}"
+            terraform_client_secret = "${{ secrets.AUTH0_TERRAFORM_CLIENT_SECRET }}"
+            tenant_name             = "${{ secrets.AUTH0_TENANT_NAME }}"
+            logo_url                = "${{ secrets.AUTH0_LOGO_URL }}"
+            support_url             = "${{ secrets.AUTH0_SUPPORT_URL }}"
+            enable_mfa              = ${{ secrets.AUTH0_ENABLE_MFA || 'false' }}
+            customdb_idp_url        = "${{ secrets.AUTH0_CUSTOMDB_IDP_URL || '' }}"
+            customdb_idp_client_id  = "${{ secrets.AUTH0_CUSTOMDB_CLIENT_ID || '' }}"
+            customdb_idp_client_secret = "${{ secrets.AUTH0_CUSTOMDB_CLIENT_SECRET || '' }}"
+          }
+          EOF
+
+      - name: Merge configuration files
+        run: |
+          cd infra/config
+          if [ -f "${{ github.event.inputs.environment }}.tfvars" ]; then
+            cat ${{ github.event.inputs.environment }}.tfvars >> ${{ github.event.inputs.environment }}.tfvars.secret
+          fi
+
+      - name: Download Plan
+        uses: actions/download-artifact@v3
+        with:
+          name: terraform-plan
+          path: infra/
+
+      - name: Terraform Init
+        run: |
+          cd infra
+          terraform init
+
+      - name: Terraform Apply
+        run: |
+          cd infra
+          terraform apply -auto-approve tfplan
+
+      - name: Generate Outputs
+        id: outputs
+        run: |
+          cd infra
+          echo "### Terraform Outputs" >> $GITHUB_STEP_SUMMARY
+          terraform output -json | jq -r 'to_entries[] | "- **\(.key)**: \(.value.value)"' >> $GITHUB_STEP_SUMMARY
+
+      - name: Deployment Summary
+        run: |
+          echo "## ✅ Deployment Successful" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Auth0 Tenant:** ${{ secrets.AUTH0_TENANT_DOMAIN }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployed by:** @${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Timestamp:** $(date -u)" >> $GITHUB_STEP_SUMMARY
